@@ -4,55 +4,108 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <errno.h>
+#include <arpa/inet.h>
 #include <getopt.h>
-#include <netdb.h>
+#include <inttypes.h>
 #include <netinet/in.h>
-#include <netinet/ip.h>
+#include <pthread.h>
 #include <sys/socket.h>
-#include <sys/types.h>
+
+#include "common.h"
 
 struct Server {
-  char ip[255];
+  struct in_addr ip;
   int port;
+  uint64_t begin, end, mod;
+  uint64_t answer;
+  bool ok;
+  pthread_t thread;
 };
 
-uint64_t MultModulo(uint64_t a, uint64_t b, uint64_t mod) {
-  uint64_t result = 0;
-  a = a % mod;
-  while (b > 0) {
-    if (b % 2 == 1)
-      result = (result + a) % mod;
-    a = (a * 2) % mod;
-    b /= 2;
+static bool ReadServers(FILE *file, struct Server **to, unsigned int *count) {
+  char line[128];
+  while (fgets(line, sizeof(line), file)) {
+    size_t length = strcspn(line, "\r\n");
+    if (length == sizeof(line) - 1) {
+      fprintf(stderr, "Server address is too long\n");
+      return false;
+    }
+    line[length] = '\0';
+    if (!line[0] || line[0] == '#')
+      continue;
+
+    struct Server server = {0};
+    char *separator = strchr(line, ':');
+    uint64_t port;
+    if (!separator) {
+      fprintf(stderr, "Expected IPv4:port: %s\n", line);
+      return false;
+    }
+    *separator = '\0';
+    if (inet_pton(AF_INET, line, &server.ip) != 1 ||
+        !ConvertStringToUI64(separator + 1, &port) ||
+        port < 1 || port > 65535) {
+      fprintf(stderr, "Invalid server: %s:%s\n", line, separator + 1);
+      return false;
+    }
+    server.port = (int)port;
+
+    struct Server *next = realloc(*to, ((size_t)*count + 1) * sizeof(server));
+    if (!next) {
+      perror("realloc");
+      return false;
+    }
+    *to = next;
+    (*to)[*count] = server;
+    ++*count;
   }
-
-  return result % mod;
-}
-
-bool ConvertStringToUI64(const char *str, uint64_t *val) {
-  char *end = NULL;
-  unsigned long long i = strtoull(str, &end, 10);
-  if (errno == ERANGE) {
-    fprintf(stderr, "Out of uint64_t range: %s\n", str);
+  if (ferror(file)) {
+    perror("read servers");
     return false;
   }
-
-  if (errno != 0)
+  if (*count == 0) {
+    fprintf(stderr, "No servers in the file\n");
     return false;
-
-  *val = i;
+  }
   return true;
 }
 
+static void *Request(void *argument) {
+  struct Server *to = argument;
+  struct sockaddr_in server = {0};
+  server.sin_family = AF_INET;
+  server.sin_port = htons(to->port);
+  server.sin_addr = to->ip;
+
+  int sck = socket(AF_INET, SOCK_STREAM, 0);
+  if (sck < 0) {
+    perror("socket");
+    return NULL;
+  }
+
+  uint64_t task[3] = {to->begin, to->end, to->mod};
+  if (connect(sck, (struct sockaddr *)&server, sizeof(server)) < 0) {
+    perror("connect");
+  } else if (SendAll(sck, task, sizeof(task)) < 0) {
+    perror("send");
+  } else if (ReceiveAll(sck, &to->answer, sizeof(to->answer)) != 1 ||
+             to->answer >= to->mod) {
+    fprintf(stderr, "Invalid or missing reply from port %d\n", to->port);
+  } else {
+    to->ok = true;
+  }
+
+  close(sck);
+  return NULL;
+}
+
 int main(int argc, char **argv) {
-  uint64_t k = -1;
-  uint64_t mod = -1;
-  char servers[255] = {'\0'}; // TODO: explain why 255
+  uint64_t k = 0;
+  uint64_t mod = 0;
+  bool have_k = false;
+  const char *servers = NULL;
 
   while (true) {
-    int current_optind = optind ? optind : 1;
-
     static struct option options[] = {{"k", required_argument, 0, 0},
                                       {"mod", required_argument, 0, 0},
                                       {"servers", required_argument, 0, 0},
@@ -64,101 +117,73 @@ int main(int argc, char **argv) {
     if (c == -1)
       break;
 
-    switch (c) {
-    case 0: {
-      switch (option_index) {
-      case 0:
-        ConvertStringToUI64(optarg, &k);
-        // TODO: your code here
-        break;
-      case 1:
-        ConvertStringToUI64(optarg, &mod);
-        // TODO: your code here
-        break;
-      case 2:
-        // TODO: your code here
-        memcpy(servers, optarg, strlen(optarg));
-        break;
-      default:
-        printf("Index %d is out of options\n", option_index);
+    if (c != 0)
+      return 1;
+    switch (option_index) {
+    case 0:
+      if (!ConvertStringToUI64(optarg, &k)) {
+        fprintf(stderr, "Invalid k\n");
+        return 1;
       }
-    } break;
-
-    case '?':
-      printf("Arguments error\n");
+      have_k = true;
       break;
-    default:
-      fprintf(stderr, "getopt returned character code 0%o?\n", c);
+    case 1:
+      if (!ConvertStringToUI64(optarg, &mod) || mod == 0) {
+        fprintf(stderr, "Invalid mod\n");
+        return 1;
+      }
+      break;
+    case 2:
+      servers = optarg;
+      break;
     }
   }
 
-  if (k == -1 || mod == -1 || !strlen(servers)) {
+  if (!have_k || mod == 0 || !servers || optind != argc) {
     fprintf(stderr, "Using: %s --k 1000 --mod 5 --servers /path/to/file\n",
             argv[0]);
     return 1;
   }
 
-  // TODO: for one server here, rewrite with servers from file
-  unsigned int servers_num = 1;
-  struct Server *to = malloc(sizeof(struct Server) * servers_num);
-  // TODO: delete this and parallel work between servers
-  to[0].port = 20001;
-  memcpy(to[0].ip, "127.0.0.1", sizeof("127.0.0.1"));
+  FILE *file = fopen(servers, "r");
+  if (!file) {
+    perror(servers);
+    return 1;
+  }
+  unsigned int servers_num = 0;
+  struct Server *to = NULL;
+  bool ok = ReadServers(file, &to, &servers_num);
+  fclose(file);
+  if (!ok) {
+    free(to);
+    return 1;
+  }
 
-  // TODO: work continiously, rewrite to make parallel
-  for (int i = 0; i < servers_num; i++) {
-    struct hostent *hostname = gethostbyname(to[i].ip);
-    if (hostname == NULL) {
-      fprintf(stderr, "gethostbyname failed with %s\n", to[i].ip);
-      exit(1);
+  unsigned int started = 0;
+  for (; started < servers_num; started++) {
+    struct Server *server = &to[started];
+    SplitRange(1, k, servers_num, started, &server->begin, &server->end);
+    server->mod = mod;
+    int err = pthread_create(&server->thread, NULL, Request, server);
+    if (err != 0) {
+      fprintf(stderr, "pthread_create: %s\n", strerror(err));
+      break;
     }
+  }
 
-    struct sockaddr_in server;
-    server.sin_family = AF_INET;
-    server.sin_port = htons(to[i].port);
-    server.sin_addr.s_addr = *((unsigned long *)hostname->h_addr);
-
-    int sck = socket(AF_INET, SOCK_STREAM, 0);
-    if (sck < 0) {
-      fprintf(stderr, "Socket creation failed!\n");
-      exit(1);
-    }
-
-    if (connect(sck, (struct sockaddr *)&server, sizeof(server)) < 0) {
-      fprintf(stderr, "Connection failed\n");
-      exit(1);
-    }
-
-    // TODO: for one server
-    // parallel between servers
-    uint64_t begin = 1;
-    uint64_t end = k;
-
-    char task[sizeof(uint64_t) * 3];
-    memcpy(task, &begin, sizeof(uint64_t));
-    memcpy(task + sizeof(uint64_t), &end, sizeof(uint64_t));
-    memcpy(task + 2 * sizeof(uint64_t), &mod, sizeof(uint64_t));
-
-    if (send(sck, task, sizeof(task), 0) < 0) {
-      fprintf(stderr, "Send failed\n");
-      exit(1);
-    }
-
-    char response[sizeof(uint64_t)];
-    if (recv(sck, response, sizeof(response), 0) < 0) {
-      fprintf(stderr, "Recieve failed\n");
-      exit(1);
-    }
-
-    // TODO: from one server
-    // unite results
-    uint64_t answer = 0;
-    memcpy(&answer, response, sizeof(uint64_t));
-    printf("answer: %llu\n", answer);
-
-    close(sck);
+  uint64_t answer = 1 % mod;
+  ok = started == servers_num;
+  for (unsigned int i = 0; i < started; i++) {
+    pthread_join(to[i].thread, NULL);
+    if (to[i].ok)
+      answer = MultModulo(answer, to[i].answer, mod);
+    else
+      ok = false;
   }
   free(to);
 
+  if (!ok)
+    return 1;
+  printf("Result: %" PRIu64 "\n", answer);
   return 0;
 }

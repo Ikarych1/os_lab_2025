@@ -7,18 +7,30 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define SERV_PORT 10050
-#define BUFSIZE 100
-#define SADDR struct sockaddr
-
-int main() {
+int main(int argc, char *argv[]) {
   const size_t kSize = sizeof(struct sockaddr_in);
 
   int lfd, cfd;
   int nread;
-  char buf[BUFSIZE];
   struct sockaddr_in servaddr;
   struct sockaddr_in cliaddr;
+
+  if (argc != 3) {
+    fprintf(stderr, "Usage: %s port bufsize\n", argv[0]);
+    exit(1);
+  }
+  char *end;
+  long port = strtol(argv[1], &end, 10);
+  if (*end || port < 1 || port > 65535) {
+    fprintf(stderr, "Invalid port\n");
+    exit(1);
+  }
+  long bufsize = strtol(argv[2], &end, 10);
+  if (*end || bufsize < 1 || bufsize > 1048576) {
+    fprintf(stderr, "Invalid buffer size\n");
+    exit(1);
+  }
+  char buf[bufsize];
 
   if ((lfd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
     perror("socket");
@@ -28,9 +40,9 @@ int main() {
   memset(&servaddr, 0, kSize);
   servaddr.sin_family = AF_INET;
   servaddr.sin_addr.s_addr = htonl(INADDR_ANY);
-  servaddr.sin_port = htons(SERV_PORT);
+  servaddr.sin_port = htons(port);
 
-  if (bind(lfd, (SADDR *)&servaddr, kSize) < 0) {
+  if (bind(lfd, (struct sockaddr *)&servaddr, kSize) < 0) {
     perror("bind");
     exit(1);
   }
@@ -41,16 +53,19 @@ int main() {
   }
 
   while (1) {
-    unsigned int clilen = kSize;
+    socklen_t clilen = kSize;
 
-    if ((cfd = accept(lfd, (SADDR *)&cliaddr, &clilen)) < 0) {
+    if ((cfd = accept(lfd, (struct sockaddr *)&cliaddr, &clilen)) < 0) {
       perror("accept");
       exit(1);
     }
     printf("connection established\n");
 
-    while ((nread = read(cfd, buf, BUFSIZE)) > 0) {
-      write(1, &buf, nread);
+    while ((nread = read(cfd, buf, bufsize)) > 0) {
+      if (write(1, buf, nread) < 0) {
+        perror("write");
+        exit(1);
+      }
     }
 
     if (nread == -1) {
